@@ -43,7 +43,8 @@ the rest of the setup.
 
 ## Controls
 
-Move the mouse to the **left edge of the window** to open the menu with styles and settings.
+Move the mouse to the **left edge of the window** to open the menu with styles and settings. In the menu you can
+also choose which speakers the delayed music plays on, e.g. a TV over HDMI (section "Dźwięk").
 
 | Key | Action |
 |---|---|

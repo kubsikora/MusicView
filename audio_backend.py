@@ -149,12 +149,26 @@ def make_backend():
 # ───────────────────────────── Linux: PulseAudio / PipeWire ─────────────────────────────
 
 def _pactl(*a):
-    return subprocess.run(["pactl", *a], capture_output=True, text=True, timeout=5)
+    env = dict(os.environ, LC_ALL="C")                       # angielskie nagłówki niezależnie od języka systemu
+    return subprocess.run(["pactl", *a], capture_output=True, text=True, timeout=5, env=env)
 
 
 def linux_sinks():
     r = _pactl("list", "short", "sinks")
     return [ln.split("\t")[1] for ln in r.stdout.splitlines() if "\t" in ln]
+
+
+def linux_sink_labels():
+    """[(nazwa_pactl, opis dla człowieka)] wszystkich wyjść PulseAudio/PipeWire."""
+    out, name = [], None
+    for ln in _pactl("list", "sinks").stdout.splitlines():
+        ln = ln.strip()
+        if ln.startswith("Name:"):
+            name = ln.split(":", 1)[1].strip()
+        elif ln.startswith("Description:") and name:
+            out.append((name, ln.split(":", 1)[1].strip()))
+            name = None
+    return out
 
 
 def linux_default_sink():
@@ -186,22 +200,23 @@ def linux_pulse_device(devs):
 # ───────────────────────────── wybór urządzeń ─────────────────────────────
 
 def find_device(devs, needle, want_input):
+    """Najpierw dokładna nazwa, potem fragment nazwy."""
     needle = needle.lower()
-    for d in devs:
-        if d.get("isLoopbackDevice"):
-            continue
-        ok = d["maxInputChannels"] > 0 if want_input else d["maxOutputChannels"] > 0
-        if ok and needle in d["name"].lower():
-            return d
-    return None
+    cands = [d for d in devs if not d.get("isLoopbackDevice")
+             and (d["maxInputChannels"] > 0 if want_input else d["maxOutputChannels"] > 0)]
+    return (next((d for d in cands if d["name"].lower() == needle), None)
+            or next((d for d in cands if needle in d["name"].lower()), None))
 
 
-def pick_speakers(be, devs, name=None):
+def pick_speakers(be, devs, name=None, fallback=False):
+    """Wyjście, na którym gra opóźniona muzyka. fallback=True: gdy wybranego urządzenia nie ma
+    (np. odłączony telewizor), zamiast błędu bierze domyślne."""
     if name:
         d = find_device(devs, name, False)
-        if not d:
+        if d:
+            return d
+        if not fallback:
             raise SystemExit(f'Nie znaleziono wyjścia audio "{name}" (zobacz --list).')
-        return d
     default = be.default_output()
     if CABLE_HINT not in default["name"].lower():
         return default
@@ -211,9 +226,9 @@ def pick_speakers(be, devs, name=None):
     raise SystemExit("Brak fizycznego wyjścia audio (głośniki/słuchawki).")
 
 
-def plan(be, mode, cable=None, out=None):
-    """Dobiera urządzenia dla trybu. Zwraca dict(in_dev, out_dev, sr, default_is_cable).
-    Rzuca SetupError, gdy do trybu cable czegoś brakuje."""
+def plan(be, mode, cable=None, out=None, out_fallback=False):
+    """Dobiera urządzenia dla trybu. Zwraca dict(in_dev, out_dev, sr, default_is_cable, out_missing).
+    out: nazwa wyjścia wybrana przez użytkownika. Rzuca SetupError, gdy do trybu cable czegoś brakuje."""
     devs = be.devices()
     cable = cable or CABLE_DEFAULT
 
@@ -224,7 +239,7 @@ def plan(be, mode, cable=None, out=None):
                 raise SetupError("install", "Brak PulseAudio/PipeWire (pactl).")
             pulse = None
         default_sink = linux_default_sink() if pulse else ""
-        res = {"default_is_cable": default_sink == LINUX_SINK}
+        res = {"default_is_cable": default_sink == LINUX_SINK, "out_missing": False}
         if mode == "loopback":
             if pulse is None:
                 d = be.default_input()
@@ -232,6 +247,13 @@ def plan(be, mode, cable=None, out=None):
             d = dict(pulse, pulse_source="@DEFAULT_MONITOR@", name="monitor głośników")
             return dict(res, in_dev=d, out_dev=None, sr=48000)
         sink = default_sink
+        if out and pulse:
+            if out != LINUX_SINK and out in linux_sinks():
+                sink = out
+            elif out_fallback:
+                res["out_missing"] = True
+            else:
+                raise SystemExit(f'Nie znaleziono wyjścia audio "{out}" (zobacz pactl list short sinks).')
         if sink == LINUX_SINK or not sink:
             sink = next((s for s in linux_sinks() if s != LINUX_SINK), "")
         out_dev = dict(pulse, pulse_sink=sink, name=sink or "głośniki") if pulse else be.default_output()
@@ -243,11 +265,12 @@ def plan(be, mode, cable=None, out=None):
             res["in_dev"] = None
         return res
 
-    res = {"default_is_cable": CABLE_HINT in be.default_output()["name"].lower()}
+    res = {"default_is_cable": CABLE_HINT in be.default_output()["name"].lower(), "out_missing": False}
     if mode == "loopback":
         d = be.default_loopback() if not USE_SD else be.default_input()   # macOS: mikrofon jako podgląd
         return dict(res, in_dev=d, out_dev=None, sr=int(d["defaultSampleRate"]))
-    out_dev = pick_speakers(be, devs, out)
+    out_dev = pick_speakers(be, devs, out, out_fallback)
+    res["out_missing"] = bool(out) and find_device(devs, out, False) is None
     sr = int(out_dev["defaultSampleRate"])
     res.update(out_dev=out_dev, sr=sr, in_dev=None)
     if mode == "cable":
@@ -259,6 +282,26 @@ def plan(be, mode, cable=None, out=None):
                              cable_sr=int(cab["defaultSampleRate"]), out_sr=sr, out_name=out_dev["name"])
         res["in_dev"] = cab
     return res
+
+
+def list_outputs(be):
+    """[(klucz, opis)] fizycznych wyjść do wyboru w menu (bez wirtualnego kabla).
+    Klucz trafia do ustawień jako "out" i z powrotem do plan()."""
+    if IS_LINUX and USE_SD and shutil.which("pactl"):
+        return [(n, label) for n, label in linux_sink_labels() if n != LINUX_SINK]
+    seen, out = set(), []
+    for d in be.devices():
+        name = d["name"]
+        if d["maxOutputChannels"] <= 0 or d.get("isLoopbackDevice") or CABLE_HINT in name.lower() or name in seen:
+            continue
+        seen.add(name)
+        out.append((name, name))
+    return out
+
+
+def output_key(dev):
+    """Klucz urządzenia wyjściowego w formacie list_outputs()."""
+    return dev.get("pulse_sink") or dev["name"]
 
 
 def list_devices():

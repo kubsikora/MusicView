@@ -30,7 +30,7 @@ os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 from styles import FONT, STYLES  # noqa: E402
 from nowplaying import NowPlaying  # noqa: E402
 from audio_backend import (  # noqa: E402
-    PLATFORM, USE_SD, SetupError, list_devices, make_backend, open_target, plan)
+    PLATFORM, USE_SD, SetupError, list_devices, list_outputs, make_backend, open_target, output_key, plan)
 
 HOP = 1024          # krok analizy (~21 ms przy 48 kHz)
 WIN = 2048          # okno FFT
@@ -94,9 +94,9 @@ class Engine:
         self.mode = args.mode
         if self.mode == "auto":
             self.mode = "file" if args.file else "cable"
-        p = plan(self.be, self.mode, args.cable, args.out)
+        p = plan(self.be, self.mode, args.cable, args.out, getattr(args, "out_fallback", False))
         self.in_dev, self.out_dev, self.sr = p["in_dev"], p["out_dev"], p["sr"]
-        self.default_is_cable = p["default_is_cable"]
+        self.default_is_cable, self.out_missing = p["default_is_cable"], p["out_missing"]
         self.gain = args.gain
         self.file_data, self.file_pos = None, 0
         self.delay = 0.0 if self.mode == "loopback" else args.delay
@@ -429,6 +429,12 @@ class Menu:
                 if active:
                     pg.draw.circle(scr, (255, 255, 255), (tx + 7, r.centery), 3)
                 tx += 24
+            elif mark == "speaker":                  # mała ikona głośnika
+                cx, cy = tx + 4, r.centery
+                pg.draw.rect(scr, (255, 255, 255), (cx - 4, cy - 3, 4, 6))
+                pg.draw.polygon(scr, (255, 255, 255), [(cx, cy - 3), (cx + 5, cy - 7), (cx + 5, cy + 7), (cx, cy + 3)])
+                pg.draw.arc(scr, (255, 255, 255), (cx + 3, cy - 6, 8, 12), -1.0, 1.0, 2)
+                tx += 24
             elif mark == "check":
                 box = pg.Rect(tx, r.centery - 8, 16, 16)
                 pg.draw.rect(scr, (255, 255, 255), box, 2, border_radius=3)
@@ -454,12 +460,13 @@ class Menu:
         row("Pasek przyszłości", "toggle", "show_timeline", mark="check", key="T",
             active=vis.settings["show_timeline"])
         row("Pełny ekran", "fullscreen", None, mark="check", key="F", active=vis.fullscreen)
-        if not vis.args.file:
-            row("Konfiguracja dźwięku", "setup", None)
         y += 12
 
+        head("DŹWIĘK")
         if vis.eng.out_dev is not None:
-            head("OPÓŹNIENIE")
+            change = self.f_key.render("zmień", True, (0, 0, 0))
+            row(fit(self.f_item, vis.output_label(), self.WIDTH - 72 - change.get_width()), "pick_output", None,
+                mark="speaker", key="zmień")
             r = pg.Rect(ox + 12, y, self.WIDTH - 24, 34)
             for bx, sign, action_arg in ((r.x, "−", -0.25), (r.right - 40, "+", 0.25)):
                 b = pg.Rect(bx, r.y, 40, 34)
@@ -467,9 +474,11 @@ class Menu:
                 t = self.f_title.render(sign, True, (255, 255, 255))
                 scr.blit(t, (b.centerx - t.get_width() / 2, b.centery - t.get_height() / 2))
                 self.items.append((b, "delay", action_arg))
-            t = self.f_item.render(f"{vis.eng.delay:.2f} s", True, (255, 255, 255))
+            t = self.f_item.render(f"opóźnienie {vis.eng.delay:.2f} s", True, (255, 255, 255))
             scr.blit(t, (r.centerx - t.get_width() / 2, r.centery - t.get_height() / 2))
-            y += 46
+            y += 42
+        if not vis.args.file:
+            row("Konfiguracja dźwięku", "setup", None)
 
         # stopka z linkiem
         made = self.f_key.render("Made by ", True, (140, 140, 140))
@@ -482,6 +491,15 @@ class Menu:
         if self.link_hover:
             pg.draw.line(scr, (255, 255, 255), (lr.left, lr.bottom - 1), (lr.right, lr.bottom - 1))
         self.items.append((lr.inflate(6, 6), "link", "https://sikorajakub.pl"))
+
+
+def fit(font, text, width):
+    """Skraca tekst z wielokropkiem, żeby zmieścił się w `width` px."""
+    if font.size(text)[0] <= width:
+        return text
+    while text and font.size(text + "…")[0] > width:
+        text = text[:-1]
+    return text.rstrip() + "…"
 
 
 def wrap(font, text, width):
@@ -536,6 +554,7 @@ class Wizard:
         eng, err = vis.eng, vis.setup_error
         skip = ("Pomiń, tylko podgląd", "skip", None, False)
         retry = ("Sprawdź ponownie", "retry", None, False)
+        speakers = ("Zmień głośniki", "pick_output", None, False)
         hello = "Cześć! Zanim zaczniemy…"
         why = "Music View opóźnia muzykę o kilka sekund, żeby zobaczyć ją, zanim ją usłyszysz. "
 
@@ -595,7 +614,7 @@ class Wizard:
                            "Po lewej wybierz swoje głośniki i w polu „Format” ustaw 48 000 Hz.",
                            "Wybierz „BlackHole 2ch” i ustaw też 48 000 Hz.",
                            "Wróć tutaj i kliknij „Sprawdź ponownie”."],
-                    buttons=[("Otwórz Audio MIDI", "open", "app:Audio MIDI Setup", True), retry, skip])
+                    buttons=[("Otwórz Audio MIDI", "open", "app:Audio MIDI Setup", True), retry, speakers, skip])
             return dict(
                 title="Jeszcze jedno ustawienie", intro=intro, note=note,
                 steps=["Kliknij „Otwórz panel dźwięku”.",
@@ -604,7 +623,7 @@ class Wizard:
                        "Zakładka „Nagrywanie”: kliknij dwukrotnie „CABLE Output” → „Zaawansowane” → "
                        "wybierz też 48000 Hz → OK.",
                        "Wróć tutaj i kliknij „Sprawdź ponownie”."],
-                buttons=[("Otwórz panel dźwięku", "open", "mmsys.cpl", True), retry, skip])
+                buttons=[("Otwórz panel dźwięku", "open", "mmsys.cpl", True), retry, speakers, skip])
 
         # route: kabel jest, trzeba puścić przez niego muzykę
         out_name = eng.out_dev["name"] if eng and eng.out_dev else "głośniki"
@@ -623,7 +642,7 @@ class Wizard:
                     "Klawisze głośności nie działają z BlackHole, reguluj głośność w Spotify. Po zamknięciu "
                     "Music View wybierz z powrotem głośniki w ustawieniach dźwięku.",
                 buttons=[("Otwórz ustawienia dźwięku", "open", "x-apple.systempreferences:com.apple.preference.sound",
-                          not heard), done])
+                          not heard), speakers, done])
         if PLATFORM == "linux":
             return dict(
                 common, title="Wirtualne wyjście gotowe! Teraz puść przez nie muzykę",
@@ -639,9 +658,9 @@ class Wizard:
                     "Music View przełącz Spotify z powrotem na głośniki.",
                 buttons=[("Otwórz mikser dźwięku", "open",
                           ["cmd:pavucontrol", "cmd:gnome-control-center sound", "cmd:systemsettings kcm_pulseaudio"],
-                          not heard), done])
+                          not heard), speakers, done])
         warn = None
-        buttons = [("Otwórz mikser głośności", "open", "ms-settings:apps-volume", not heard), done]
+        buttons = [("Otwórz mikser głośności", "open", "ms-settings:apps-volume", not heard), speakers, done]
         if eng and eng.default_is_cable:
             warn = ("Uwaga: „CABLE Input” jest teraz domyślnym wyjściem Windows, więc opóźnione będą WSZYSTKIE "
                     "dźwięki, nie tylko Spotify. Jeśli chcesz opóźniać tylko Spotify, w ustawieniach dźwięku "
@@ -752,6 +771,105 @@ class Wizard:
         self.layout(scr, card.x + pad, card.y + pad, cw, mouse, draw=True)
 
 
+class OutputPicker:
+    """Okienko wyboru głośników, na których gra opóźniona muzyka (np. telewizor po HDMI)."""
+    ROW = 46
+
+    def __init__(self, vis):
+        self.vis = vis
+        pg = vis.pg
+        self.f_title = pg.font.SysFont(FONT, 26, bold=True)
+        self.f_body = pg.font.SysFont(FONT, 17)
+        self.f_small = pg.font.SysFont(FONT, 14)
+        self.f_btn = pg.font.SysFont(FONT, 17, bold=True)
+        self.opts = None
+        self.items = []
+        self.card = None
+        self.hover = False
+
+    @property
+    def active(self):
+        return self.opts is not None
+
+    def open(self):
+        self.opts = [(None, "Automatycznie (wyjście domyślne systemu)")] + list_outputs(self.vis.eng.be)
+
+    def close(self):
+        self.opts = None
+
+    def click(self, pos):
+        for r, action, arg in self.items:
+            if r.collidepoint(pos):
+                self.vis.do(action, arg)
+                return
+        if self.card and not self.card.collidepoint(pos):
+            self.close()
+
+    def draw(self, scr, mouse):
+        self.items, self.hover, self.card = [], False, None
+        if not self.active:
+            return
+        pg, vis = self.vis.pg, self.vis
+        W, H = scr.get_size()
+        shade = pg.Surface((W, H), pg.SRCALPHA)
+        shade.fill((0, 0, 0, 175))
+        scr.blit(shade, (0, 0))
+        pad, cw = 34, min(600, W - 100)
+        intro = wrap(self.f_body, "Music View odbiera muzykę z kabla, opóźnia ją i gra dalej na urządzeniu, które tu "
+                                  "wybierzesz. Podłączony telewizor albo głośnik Bluetooth też jest na liście.", cw)
+        rows_h = max(1, min(len(self.opts), (H - 300) // self.ROW)) * self.ROW
+        h = 40 + len(intro) * self.f_body.get_linesize() + 18 + rows_h + 24 + 44
+        card = pg.Rect(0, 0, cw + 2 * pad, h + 2 * pad)
+        card.center = (W / 2, H / 2)
+        self.card = card
+        pg.draw.rect(scr, (10, 10, 10), card, border_radius=18)
+        pg.draw.rect(scr, (60, 60, 60), card, 1, border_radius=18)
+        x, y = card.x + pad, card.y + pad
+        scr.blit(self.f_title.render("Na czym grać muzykę?", True, (255, 255, 255)), (x, y))
+        y += 40
+        for line in intro:
+            scr.blit(self.f_body.render(line, True, (165, 165, 165)), (x, y))
+            y += self.f_body.get_linesize()
+        y += 18
+        chosen = vis.settings.get("out")
+        playing = output_key(vis.eng.out_dev) if vis.eng.out_dev else None
+        for key, label in self.opts[:rows_h // self.ROW]:
+            r = pg.Rect(x - 10, y, cw + 20, self.ROW - 6)
+            hov = r.collidepoint(mouse)
+            active = key == chosen
+            if hov or active:
+                pg.draw.rect(scr, (48, 48, 48) if hov else (28, 28, 28), r, border_radius=8)
+            pg.draw.circle(scr, (255, 255, 255), (r.x + 19, r.centery), 7, 2)
+            if active:
+                pg.draw.circle(scr, (255, 255, 255), (r.x + 19, r.centery), 3)
+            tag = ""
+            if key is None and chosen is None and vis.eng.out_dev:
+                tag = "teraz: " + vis.output_label()
+            elif key is not None and key == playing:
+                tag = "gra teraz"
+            tw = self.f_small.size(tag)[0] + 16 if tag else 0
+            t = self.f_body.render(fit(self.f_body, label, r.w - 54 - tw), True, (255, 255, 255))
+            scr.blit(t, (r.x + 38, r.centery - t.get_height() / 2))
+            if tag:
+                tt = self.f_small.render(tag, True, (80, 220, 120))
+                scr.blit(tt, (r.right - tt.get_width() - 12, r.centery - tt.get_height() / 2))
+            self.items.append((r, "output", key))
+            self.hover = self.hover or hov
+            y += self.ROW
+        y += 24
+        bx = x
+        for label, action in (("Zamknij", "picker_close"), ("Odśwież listę", "picker_refresh")):
+            t = self.f_btn.render(label, True, (255, 255, 255))
+            r = pg.Rect(bx, y, t.get_width() + 40, 44)
+            hov = r.collidepoint(mouse)
+            pg.draw.rect(scr, (45, 45, 45) if hov else (22, 22, 22), r, border_radius=10)
+            pg.draw.rect(scr, (110, 110, 110), r, 1, border_radius=10)
+            scr.blit(t, (r.centerx - t.get_width() / 2, r.centery - t.get_height() / 2))
+            self.items.append((r, action, None))
+            self.hover = self.hover or hov
+            bx = r.right + 12
+
+
 class Visual:
     def __init__(self, args, settings):
         import pygame
@@ -770,6 +888,7 @@ class Visual:
         self.fullscreen = False
         self.menu = Menu(self)
         self.wizard = Wizard(self)
+        self.picker = OutputPicker(self)
         self.setup_error = None
         self.engine_t0 = time.perf_counter()
         self.heard = False          # czy w kablu był już jakiś dźwięk
@@ -793,6 +912,8 @@ class Visual:
             self.eng = None
         a = copy.copy(self.args)
         a.mode, a.delay = mode, float(self.settings["delay"])
+        a.out = self.args.out or self.settings.get("out")
+        a.out_fallback = not self.args.out           # zapamiętane głośniki odłączone → graj na domyślnych
         self.setup_error = None
         try:
             eng = Engine(a)
@@ -809,6 +930,9 @@ class Visual:
         print(eng.describe(), flush=True)
 
     def boot(self):
+        if self.args.open_picker:                              # tylko do testów
+            self.start_engine("file" if self.args.file else "cable")
+            return self.picker.open()
         if self.args.file:
             return self.start_engine("file")
         if self.args.mode == "loopback":
@@ -830,6 +954,25 @@ class Visual:
         if self.eng.mode != "cable":
             self.start_engine("cable")
         self.wizard.open(self.setup_error.kind if self.setup_error else "route")
+
+    def restart_engine(self):
+        """Ponowny start z aktualnymi ustawieniami (np. po zmianie głośników)."""
+        if self.args.file:
+            mode = "file"
+        else:
+            mode = "loopback" if self.args.mode == "loopback" else "cable"
+        self.start_engine(mode)
+        if self.setup_error:
+            self.wizard.open(self.setup_error.kind)
+
+    def output_label(self):
+        dev = self.eng.out_dev
+        if not dev:
+            return ""
+        key = output_key(dev)
+        if dev.get("pulse_sink"):
+            return next((label for k, label in list_outputs(self.eng.be) if k == key), key)
+        return key
 
     def open_external(self, target):
         if self.fullscreen:            # okna Windows nie przebiją się nad pełny ekran
@@ -873,6 +1016,23 @@ class Visual:
             else:
                 self.wizard.open("route")
             return
+        elif action == "pick_output":
+            self.menu.want = False
+            self.picker.open()
+            return
+        elif action == "picker_close":
+            self.picker.close()
+            return
+        elif action == "picker_refresh":           # nowo podłączone urządzenia widać dopiero po restarcie audio
+            self.restart_engine()
+            self.picker.open()
+            return
+        elif action == "output":
+            self.picker.close()
+            s["out"] = arg
+            save_settings(s)
+            self.restart_engine()
+            return
         elif action == "skip":
             self.wizard.close()
             return
@@ -896,7 +1056,10 @@ class Visual:
                     running = False
                 elif e.type == pg.KEYDOWN:
                     if e.key == pg.K_ESCAPE:
-                        running = False
+                        if self.picker.active:
+                            self.picker.close()
+                        else:
+                            running = False
                     elif e.key in keys:
                         self.do(*keys[e.key])
                     elif pg.K_1 <= e.key <= pg.K_9 and e.key - pg.K_1 < len(STYLES):
@@ -904,13 +1067,16 @@ class Visual:
                 elif e.type == pg.MOUSEMOTION:
                     self.last_mouse_move = time.perf_counter()
                 elif e.type == pg.MOUSEBUTTONDOWN and e.button == 1:
-                    if self.wizard.active:
+                    if self.picker.active:
+                        self.picker.click(e.pos)
+                    elif self.wizard.active:
                         self.wizard.click(e.pos)
                     elif self.toast_rect and self.toast_rect.collidepoint(e.pos):
-                        self.open_setup()
+                        self.do(self.toast_action)
                     else:
                         self.menu.click(e.pos)
-            self.menu.update(pg.mouse.get_pos(), pg.mouse.get_focused() and not self.wizard.active)
+            self.menu.update(pg.mouse.get_pos(),
+                             pg.mouse.get_focused() and not self.wizard.active and not self.picker.active)
             self.ana.update()
             self.draw()
             pg.display.flip()
@@ -985,8 +1151,9 @@ class Visual:
         self.draw_toast(mouse)
         self.menu.draw(scr, mouse, hint=recent_move and pg.mouse.get_focused() and not self.wizard.active)
         self.wizard.draw(scr, mouse)
-        pg.mouse.set_visible(recent_move or self.menu.want or self.wizard.active)
-        hand = (self.menu.visible and self.menu.link_hover) or self.wizard.hover \
+        self.picker.draw(scr, mouse)
+        pg.mouse.set_visible(recent_move or self.menu.want or self.wizard.active or self.picker.active)
+        hand = (self.menu.visible and self.menu.link_hover) or self.wizard.hover or self.picker.hover \
             or bool(self.toast_rect and self.toast_rect.collidepoint(mouse))
         if hand != getattr(self, "_hand", False):
             pg.mouse.set_cursor(pg.SYSTEM_CURSOR_HAND if hand else pg.SYSTEM_CURSOR_ARROW)
@@ -995,15 +1162,23 @@ class Visual:
     def draw_toast(self, mouse):
         """Podpowiedź na dole ekranu, gdy coś jest nie tak z konfiguracją."""
         self.toast_rect = None
-        if self.wizard.active or self.args.file:
+        if self.wizard.active or self.picker.active:
             return
         el = time.perf_counter() - self.engine_t0
-        if self.eng.mode == "cable" and not self.heard and el > 6:
+        if self.eng.out_missing and el < 10:
+            text = f"Nie widzę wybranych głośników ({self.settings.get('out')}). Gra na: {self.output_label()}. " \
+                   "Kliknij, żeby zmienić."
+            action = "pick_output"
+        elif self.args.file:
+            return
+        elif self.eng.mode == "cable" and not self.heard and el > 6:
             target = {"windows": "ustawić Spotify na CABLE Input", "macos": "ustawić wyjście dźwięku na BlackHole",
                       "linux": "ustawić Spotify na wyjście MusicView"}[PLATFORM]
             text = f"Nie słyszę dźwięku w kablu. Kliknij tutaj, żeby {target}."
+            action = "setup"
         elif self.eng.mode == "loopback" and self.setup_error and el < 15:
             text = "Tryb podglądu: bez opóźnienia i bez wglądu w przyszłość. Kliknij, żeby dokończyć konfigurację."
+            action = "setup"
         else:
             return
         pg, scr = self.pg, self.screen
@@ -1014,7 +1189,7 @@ class Visual:
         pg.draw.rect(scr, (40, 40, 40) if r.collidepoint(mouse) else (14, 14, 14), r, border_radius=12)
         pg.draw.rect(scr, (90, 90, 90), r, 1, border_radius=12)
         scr.blit(t, (r.x + 18, r.y + 10))
-        self.toast_rect = r
+        self.toast_rect, self.toast_action = r, action
 
     def draw_timeline(self, x0, y0, W, Hs, h_now, ahead_s):
         pg, ana = self.pg, self.ana
@@ -1080,6 +1255,7 @@ def main():
     p.add_argument("--seconds", type=float, help=argparse.SUPPRESS)
     p.add_argument("--screenshot", help=argparse.SUPPRESS)
     p.add_argument("--open-menu", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--open-picker", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--wizard", choices=["install", "rate", "route"], help=argparse.SUPPRESS)
     args = p.parse_args()
     if args.list:
