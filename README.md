@@ -1,53 +1,60 @@
 # Music View
 
-Wizualizacja muzyki, która **widzi przyszłość**. Music View opóźnia dźwięk o ok. 2 sekundy i w tym czasie
-analizuje to, co dopiero zabrzmi. Dzięki temu obraz trafia w beat co do milisekundy, a przed dropem
-wizualizacja „nabiera powietrza” jeszcze zanim go usłyszysz.
+A music visualizer that **sees the future**. Music View delays your audio by about 2 seconds and uses that time
+to analyze what is about to play. The visuals hit every beat to the millisecond, and before a drop they start
+building up before you even hear it.
 
-Działa ze Spotify i każdym innym odtwarzaczem. Ma 7 stylów: Pierścień, Linia, Amplituner, Stroboskop,
-Galaktyka, Ciecz i Napis z tytułem utworu.
+Works with Spotify and any other player. Comes with 7 styles: Ring, Line, Bars, Strobe, Galaxy, Liquid and
+Title (shows the current track name).
+
+> **Note:** the app interface and the [Wiki](../../wiki) are in **Polish**.
+
+![Music View styles](docs/styles.png)
+
+![Drop countdown and the "future" strip](docs/hero.png)
+
+*The strip at the bottom shows audio that has already been analyzed but not played yet. Here the app counts down
+to a drop 1.4 s ahead.*
 
 ```
-odtwarzacz ─► wirtualny kabel ─► Music View ─┬─► (po 2 s) ─► głośniki
-                                             └─► analiza ─► obraz
+player ─► virtual cable ─► Music View ─┬─► (2 s later) ─► speakers
+                                       └─► analysis ─► visuals
 ```
 
-## Instalacja
+## Installation
 
-Potrzebny jest **Python 3.9+** ([python.org](https://www.python.org/downloads/)) i darmowy **wirtualny kabel audio**.
-Pobierz repozytorium (**Code → Download ZIP**), rozpakuj i kliknij dwukrotnie plik dla swojego systemu.
-Za pierwszym razem plik sam zainstaluje biblioteki (ok. minuty), a potem kreator w aplikacji przeprowadzi Cię
-przez resztę konfiguracji.
+You need **Python 3.9+** ([python.org](https://www.python.org/downloads/)) and a free **virtual audio cable**.
+Download the repo (**Code → Download ZIP**), unzip it and double-click the file for your system.
+On first launch it installs the libraries by itself (about a minute), then an in-app wizard walks you through
+the rest of the setup.
 
-| System | Kliknij | Wirtualny kabel |
+| System | Double-click | Virtual cable |
 |---|---|---|
 | **Windows** | `Music View (Windows).bat` | [VB-CABLE](https://vb-audio.com/Cable/) |
 | **macOS** | `Music View (macOS).command` | [BlackHole 2ch](https://existential.audio/blackhole/) |
-| **Linux** | `Music View (Linux).sh` | tworzony automatycznie (PulseAudio/PipeWire) |
+| **Linux** | `Music View (Linux).sh` | created automatically (PulseAudio/PipeWire) |
 
-- **Windows:** w instalatorze Pythona zaznacz „Add python.exe to PATH”. Spotify przełączasz na `CABLE Input` w Mikserze głośności.
-- **macOS:** za pierwszym razem kliknij plik **prawym przyciskiem → Otwórz**, bo macOS blokuje pliki z internetu. Jako wyjście dźwięku systemu wybierz `BlackHole 2ch`.
-- **Linux:** potrzebne pakiety: `sudo apt install python3-venv libportaudio2 pulseaudio-utils pavucontrol`. Spotify przełączasz na `MusicView` w pavucontrol.
-- Jeśli macOS albo Linux nie chce uruchomić pliku, nadaj mu raz prawa: `chmod +x Music*` w folderze aplikacji.
+- **Windows:** in the Python installer tick "Add python.exe to PATH". Route Spotify to `CABLE Input` in the Volume Mixer.
+- **macOS:** the first time, **right-click the file → Open**, because macOS blocks files downloaded from the internet. Set the system output to `BlackHole 2ch`.
+- **Linux:** required packages: `sudo apt install python3-venv libportaudio2 pulseaudio-utils pavucontrol`. Route Spotify to `MusicView` in pavucontrol.
+- If macOS or Linux refuses to run the file, make it executable once: `chmod +x Music*` in the app folder.
 
-> Wersje dla macOS i Linuksa nie były jeszcze testowane na prawdziwym sprzęcie. Problemy zgłaszaj w Issues.
+> The macOS and Linux versions have not been tested on real hardware yet. Please report problems in Issues.
 
-## Obsługa
+## Controls
 
-Najedź myszką na **lewą krawędź okna**, żeby otworzyć menu ze stylami i ustawieniami.
+Move the mouse to the **left edge of the window** to open the menu with styles and settings.
 
-Klawisze:
-
-| Klawisz | Działanie |
+| Key | Action |
 |---|---|
-| `1`–`7` | wybór stylu |
-| `H` | napisy |
-| `T` | pasek przyszłości |
-| `F` | pełny ekran |
-| `↑` / `↓` | opóźnienie |
-| `Esc` | wyjście |
+| `1`–`7` | choose style |
+| `H` | toggle text |
+| `T` | toggle the future strip |
+| `F` | fullscreen |
+| `↑` / `↓` | change delay |
+| `Esc` | quit |
 
-Więcej o tym, jak to działa, trybach uruchamiania, stylach i rozwiązywaniu problemów jest w **[Wiki](../../wiki)**.
+How it works, launch modes, styles and troubleshooting are described in the **[Wiki](../../wiki)** (in Polish).
 
 ---
 
