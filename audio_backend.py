@@ -1,0 +1,300 @@
+"""
+Warstwa audio zależna od systemu.
+
+  Windows – PyAudioWPatch (WASAPI). Kabel: VB-CABLE. Podgląd bez kabla: loopback głośników.
+  macOS   – sounddevice (CoreAudio). Kabel: BlackHole 2ch. Podgląd bez kabla: mikrofon.
+  Linux   – sounddevice przez PulseAudio/PipeWire. Kabel: wirtualne wyjście „MusicView”
+            (null-sink), które aplikacja sama tworzy przez `pactl`. Podgląd: monitor głośników.
+
+Silnik (musicview.Engine) korzysta tylko z: plan(), Backend.open_input/open_output/close, devices().
+Callbacki działają na tablicach numpy: wejście dostaje (n, kanały), wyjście zwraca (n, 2) float32.
+"""
+import os
+import shutil
+import subprocess
+import sys
+
+import numpy as np
+
+IS_WIN = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
+IS_LINUX = sys.platform.startswith("linux")
+PLATFORM = "windows" if IS_WIN else "macos" if IS_MAC else "linux"
+# MUSICVIEW_BACKEND=sd wymusza sounddevice (do testów ścieżki macOS/Linux na Windowsie)
+USE_SD = not IS_WIN or os.environ.get("MUSICVIEW_BACKEND") == "sd"
+
+CHUNK = 512
+LINUX_SINK = "musicview"
+CABLE_DEFAULT = "CABLE Output" if IS_WIN else "BlackHole" if IS_MAC else LINUX_SINK
+CABLE_HINT = "cable" if IS_WIN else "blackhole" if IS_MAC else LINUX_SINK   # rozpoznaje kabel w nazwie wyjścia
+
+
+class SetupError(Exception):
+    """Brakuje czegoś do trybu cable — pokazujemy kreator zamiast kończyć program."""
+
+    def __init__(self, kind, msg, **info):
+        super().__init__(msg)
+        self.kind, self.info = kind, info
+
+
+class _Stream:
+    def __init__(self, stop, latency=0.0):
+        self.stop, self.latency = stop, latency
+
+
+# ───────────────────────────── Windows (WASAPI) ─────────────────────────────
+
+class WinBackend:
+    def __init__(self):
+        import pyaudiowpatch as m
+        self.m = m
+        self.pa = m.PyAudio()
+        self.api = self.pa.get_host_api_info_by_type(m.paWASAPI)
+
+    def devices(self):
+        devs = [self.pa.get_device_info_by_index(i) for i in range(self.pa.get_device_count())]
+        return [d for d in devs if d["hostApi"] == self.api["index"]]
+
+    def default_output(self):
+        return self.pa.get_device_info_by_index(self.api["defaultOutputDevice"])
+
+    def default_loopback(self):
+        return self.pa.get_default_wasapi_loopback()
+
+    def open_input(self, dev, ch, sr, cb):
+        m = self.m
+
+        def _cb(data, n, ti, st):
+            cb(np.frombuffer(data, np.float32).reshape(-1, ch))
+            return (None, m.paContinue)
+        s = self.pa.open(format=m.paFloat32, channels=ch, rate=sr, input=True, input_device_index=dev["index"],
+                         frames_per_buffer=CHUNK, stream_callback=_cb)
+        return _Stream(lambda: (s.stop_stream(), s.close()))
+
+    def open_output(self, dev, sr, cb):
+        m = self.m
+
+        def _cb(data, n, ti, st):
+            return (cb(n).astype(np.float32).tobytes(), m.paContinue)
+        s = self.pa.open(format=m.paFloat32, channels=2, rate=sr, output=True, output_device_index=dev["index"],
+                         frames_per_buffer=CHUNK, stream_callback=_cb)
+        return _Stream(lambda: (s.stop_stream(), s.close()), s.get_output_latency())
+
+    def close(self):
+        self.pa.terminate()
+
+
+# ───────────────────────────── macOS / Linux (sounddevice) ─────────────────────────────
+
+class SDBackend:
+    def __init__(self):
+        import sounddevice as sd
+        self.sd = sd
+        try:                       # odśwież listę urządzeń (np. po instalacji BlackHole)
+            sd._terminate()
+            sd._initialize()
+        except Exception:
+            pass
+
+    def devices(self):
+        out = []
+        for i, d in enumerate(self.sd.query_devices()):
+            out.append({"index": i, "name": d["name"], "maxInputChannels": d["max_input_channels"],
+                        "maxOutputChannels": d["max_output_channels"], "defaultSampleRate": d["default_samplerate"],
+                        "hostApi": d["hostapi"]})
+        return out
+
+    def default_output(self):
+        idx = self.sd.default.device[1]
+        if idx is None or idx < 0:
+            idx = self.sd.query_devices(kind="output")["index"]
+        return self.devices()[idx]
+
+    def default_input(self):
+        idx = self.sd.default.device[0]
+        if idx is None or idx < 0:
+            idx = self.sd.query_devices(kind="input")["index"]
+        return self.devices()[idx]
+
+    def open_input(self, dev, ch, sr, cb):
+        if dev.get("pulse_source"):
+            os.environ["PULSE_SOURCE"] = dev["pulse_source"]
+
+        def _cb(indata, frames, t, status):
+            cb(indata.copy())
+        s = self.sd.InputStream(device=dev["index"], channels=ch, samplerate=sr, dtype="float32",
+                                blocksize=CHUNK, callback=_cb)
+        s.start()
+        return _Stream(lambda: (s.stop(), s.close()), s.latency)
+
+    def open_output(self, dev, sr, cb):
+        if dev.get("pulse_sink"):
+            os.environ["PULSE_SINK"] = dev["pulse_sink"]
+
+        def _cb(outdata, frames, t, status):
+            outdata[:] = cb(frames)
+        s = self.sd.OutputStream(device=dev["index"], channels=2, samplerate=sr, dtype="float32",
+                                 blocksize=CHUNK, callback=_cb)
+        s.start()
+        return _Stream(lambda: (s.stop(), s.close()), s.latency)
+
+    def close(self):
+        pass
+
+
+def make_backend():
+    return SDBackend() if USE_SD else WinBackend()
+
+
+# ───────────────────────────── Linux: PulseAudio / PipeWire ─────────────────────────────
+
+def _pactl(*a):
+    return subprocess.run(["pactl", *a], capture_output=True, text=True, timeout=5)
+
+
+def linux_sinks():
+    r = _pactl("list", "short", "sinks")
+    return [ln.split("\t")[1] for ln in r.stdout.splitlines() if "\t" in ln]
+
+
+def linux_default_sink():
+    r = _pactl("get-default-sink")
+    if r.returncode == 0 and r.stdout.strip():
+        return r.stdout.strip()
+    for ln in _pactl("info").stdout.splitlines():          # starsze pactl
+        if ln.startswith("Default Sink:"):
+            return ln.split(":", 1)[1].strip()
+    return ""
+
+
+def linux_ensure_sink():
+    """Tworzy wirtualne wyjście „MusicView”, jeśli go jeszcze nie ma (zostaje do restartu komputera)."""
+    if LINUX_SINK not in linux_sinks():
+        _pactl("load-module", "module-null-sink", f"sink_name={LINUX_SINK}",
+               "sink_properties=device.description=MusicView")
+
+
+def linux_pulse_device(devs):
+    """Urządzenie PortAudio, które prowadzi do PulseAudio/PipeWire."""
+    for name in ("pulse", "pipewire", "default"):
+        for d in devs:
+            if d["name"].lower() == name and d["maxInputChannels"] > 0 and d["maxOutputChannels"] > 0:
+                return d
+    return None
+
+
+# ───────────────────────────── wybór urządzeń ─────────────────────────────
+
+def find_device(devs, needle, want_input):
+    needle = needle.lower()
+    for d in devs:
+        if d.get("isLoopbackDevice"):
+            continue
+        ok = d["maxInputChannels"] > 0 if want_input else d["maxOutputChannels"] > 0
+        if ok and needle in d["name"].lower():
+            return d
+    return None
+
+
+def pick_speakers(be, devs, name=None):
+    if name:
+        d = find_device(devs, name, False)
+        if not d:
+            raise SystemExit(f'Nie znaleziono wyjścia audio "{name}" (zobacz --list).')
+        return d
+    default = be.default_output()
+    if CABLE_HINT not in default["name"].lower():
+        return default
+    for d in devs:
+        if d["maxOutputChannels"] > 0 and CABLE_HINT not in d["name"].lower() and not d.get("isLoopbackDevice"):
+            return d
+    raise SystemExit("Brak fizycznego wyjścia audio (głośniki/słuchawki).")
+
+
+def plan(be, mode, cable=None, out=None):
+    """Dobiera urządzenia dla trybu. Zwraca dict(in_dev, out_dev, sr, default_is_cable).
+    Rzuca SetupError, gdy do trybu cable czegoś brakuje."""
+    devs = be.devices()
+    cable = cable or CABLE_DEFAULT
+
+    if IS_LINUX and USE_SD:
+        pulse = linux_pulse_device(devs)
+        if pulse is None or not shutil.which("pactl"):
+            if mode == "cable":
+                raise SetupError("install", "Brak PulseAudio/PipeWire (pactl).")
+            pulse = None
+        default_sink = linux_default_sink() if pulse else ""
+        res = {"default_is_cable": default_sink == LINUX_SINK}
+        if mode == "loopback":
+            if pulse is None:
+                d = be.default_input()
+                return dict(res, in_dev=d, out_dev=None, sr=int(d["defaultSampleRate"]))
+            d = dict(pulse, pulse_source="@DEFAULT_MONITOR@", name="monitor głośników")
+            return dict(res, in_dev=d, out_dev=None, sr=48000)
+        sink = default_sink
+        if sink == LINUX_SINK or not sink:
+            sink = next((s for s in linux_sinks() if s != LINUX_SINK), "")
+        out_dev = dict(pulse, pulse_sink=sink, name=sink or "głośniki") if pulse else be.default_output()
+        res.update(out_dev=out_dev, sr=48000)
+        if mode == "cable":
+            linux_ensure_sink()
+            res["in_dev"] = dict(pulse, pulse_source=LINUX_SINK + ".monitor", name="MusicView (wirtualne wyjście)")
+        else:
+            res["in_dev"] = None
+        return res
+
+    res = {"default_is_cable": CABLE_HINT in be.default_output()["name"].lower()}
+    if mode == "loopback":
+        d = be.default_loopback() if not USE_SD else be.default_input()   # macOS: mikrofon jako podgląd
+        return dict(res, in_dev=d, out_dev=None, sr=int(d["defaultSampleRate"]))
+    out_dev = pick_speakers(be, devs, out)
+    sr = int(out_dev["defaultSampleRate"])
+    res.update(out_dev=out_dev, sr=sr, in_dev=None)
+    if mode == "cable":
+        cab = find_device(devs, cable, True)
+        if not cab:
+            raise SetupError("install", f'Nie znaleziono wirtualnego kabla "{cable}".')
+        if int(cab["defaultSampleRate"]) != sr:
+            raise SetupError("rate", "Różne częstotliwości kabla i głośników.",
+                             cable_sr=int(cab["defaultSampleRate"]), out_sr=sr, out_name=out_dev["name"])
+        res["in_dev"] = cab
+    return res
+
+
+def list_devices():
+    be = make_backend()
+    for d in be.devices():
+        print(f"{d['index']:3d}  in:{d['maxInputChannels']} out:{d['maxOutputChannels']}  "
+              f"{int(d['defaultSampleRate'])} Hz  {d['name']}")
+    be.close()
+
+
+# ───────────────────────────── otwieranie stron i ustawień systemu ─────────────────────────────
+
+def open_target(target):
+    """URL albo skrót do ustawień systemu. Listy oznaczają kolejne próby (pierwsza, która się uda)."""
+    if isinstance(target, (list, tuple)):
+        for t in target:
+            if open_target(t):
+                return True
+        return False
+    try:
+        if target.startswith("cmd:"):
+            cmd = target[4:].split()
+            if not shutil.which(cmd[0]):
+                return False
+            subprocess.Popen(cmd)
+        elif target.startswith("app:"):                       # macOS: open -a "Nazwa"
+            subprocess.Popen(["open", "-a", target[4:]])
+        elif IS_WIN:
+            if target == "mmsys.cpl":
+                subprocess.Popen(["control", "mmsys.cpl"])
+            else:
+                os.startfile(target)
+        elif IS_MAC:
+            subprocess.Popen(["open", target])
+        else:
+            subprocess.Popen(["xdg-open", target])
+        return True
+    except OSError:
+        return False

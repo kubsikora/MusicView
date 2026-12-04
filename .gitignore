@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+dist/
+settings.json
+musicview-error.log
+test/*.wav
+test/*.png
