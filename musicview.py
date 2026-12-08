@@ -30,7 +30,8 @@ os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 from styles import FONT, STYLES  # noqa: E402
 from nowplaying import NowPlaying  # noqa: E402
 from audio_backend import (  # noqa: E402
-    PLATFORM, USE_SD, SetupError, list_devices, list_outputs, make_backend, open_target, output_key, plan)
+    PLATFORM, USE_SD, SetupError, list_devices, list_outputs, make_backend, open_target, output_key, plan,
+                           windows_mic_blocked)
 
 HOP = 1024          # krok analizy (~21 ms przy 48 kHz)
 WIN = 2048          # okno FFT
@@ -97,6 +98,7 @@ class Engine:
         p = plan(self.be, self.mode, args.cable, args.out, getattr(args, "out_fallback", False))
         self.in_dev, self.out_dev, self.sr = p["in_dev"], p["out_dev"], p["sr"]
         self.default_is_cable, self.out_missing = p["default_is_cable"], p["out_missing"]
+        self.in_fallback = p.get("in_fallback")
         self.gain = args.gain
         self.file_data, self.file_pos = None, 0
         self.delay = 0.0 if self.mode == "loopback" else args.delay
@@ -126,13 +128,22 @@ class Engine:
 
     def start(self):
         if self.in_dev is not None:
-            ch = max(1, self.in_dev["maxInputChannels"])
-            self.in_ch = min(2, ch) if USE_SD else ch      # WASAPI chce pełną liczbę kanałów urządzenia
-            self.streams.append(self.be.open_input(self.in_dev, self.in_ch, self.sr, self._in_cb))
+            try:
+                self._open_input()
+            except OSError:
+                if not self.in_fallback:
+                    raise
+                self.in_dev = self.in_fallback          # ten sam dźwięk, łapany z drugiej strony kabla
+                self._open_input()
         if self.out_dev is not None:
             s = self.be.open_output(self.out_dev, self.sr, self._out_cb)
             self.out_latency = int(s.latency * self.sr)
             self.streams.append(s)
+
+    def _open_input(self):
+        ch = max(1, self.in_dev["maxInputChannels"])
+        self.in_ch = min(2, ch) if USE_SD else ch      # WASAPI chce pełną liczbę kanałów urządzenia
+        self.streams.append(self.be.open_input(self.in_dev, self.in_ch, self.sr, self._in_cb))
 
     def stop(self):
         for s in self.streams:
@@ -169,7 +180,14 @@ class Engine:
             avail = d
         err = avail - d
         # dryf zegarów kabla i głośników: lekko przyspieszamy/zwalniamy, przy dużym błędzie skok
-        if abs(err) > 0.25 * self.sr:
+        if err < -0.25 * self.sr:
+            # wejście przestało dawać dane (np. loopback w ciszy, pauza): czekamy na nowy dźwięk
+            # i pełny bufor opóźnienia, zamiast cofać się i powtarzać stare fragmenty
+            self.started = False
+            self.read_pos = self.ring.write_pos
+            self.resyncs += 1
+            return silence
+        if err > 0.25 * self.sr:
             self.read_pos = self.ring.write_pos - d
             self.resyncs += 1
             k = 0
@@ -602,6 +620,39 @@ class Wizard:
                 tip="Bez tego wizualizacja reaguje na mikrofon (tryb podglądu, bez opóźnienia).",
                 buttons=[("Sprawdź ponownie", "retry", None, True), skip])
 
+        if self.page == "mic":
+            return dict(
+                title="Windows blokuje dźwięk z kabla",
+                intro=["Windows traktuje wirtualny kabel jak mikrofon, a w ustawieniach prywatności dostęp do "
+                       "mikrofonu jest wyłączony. Dlatego Music View nie może odebrać muzyki z kabla."],
+                steps=["Kliknij „Otwórz ustawienia prywatności”.",
+                       "Włącz „Dostęp do mikrofonu” na samej górze strony.",
+                       "Niżej włącz też „Zezwalaj aplikacjom klasycznym na dostęp do mikrofonu”.",
+                       "Wróć tutaj i kliknij „Sprawdź ponownie”."],
+                note="Windows nadal blokuje kabel. Sprawdź oba przełączniki jeszcze raz." if self.note else None,
+                tip="Music View niczego nie nagrywa ani nie wysyła. Dźwięk z kabla trafia tylko do bufora opóźnienia "
+                    "i na głośniki.",
+                buttons=[("Otwórz ustawienia prywatności", "open", "ms-settings:privacy-microphone", True),
+                         retry, skip])
+
+        if self.page == "open":
+            i = err.info if err and err.kind == "open" else {"device": "kabel"}
+            privacy = {"windows": "ms-settings:privacy-microphone",
+                       "macos": "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"}
+            buttons = [retry, skip]
+            if PLATFORM in privacy:
+                buttons.insert(0, ("Ustawienia prywatności", "open", privacy[PLATFORM], False))
+            return dict(
+                title="Nie udało się otworzyć kabla",
+                intro=[f"System nie pozwolił Music View odebrać dźwięku z: {i.get('device') or 'kabel'}. "
+                       f"({err}) " if err else "System nie pozwolił Music View odebrać dźwięku z kabla."],
+                steps=["Zamknij inne programy, które mogą używać kabla na wyłączność (np. programy do nagrywania).",
+                       "Sprawdź w ustawieniach prywatności, czy aplikacje mają dostęp do mikrofonu. System traktuje "
+                       "kabel jak mikrofon.",
+                       "Kliknij „Sprawdź ponownie”. Jeśli to nie pomoże, uruchom ponownie komputer."],
+                note="Nadal się nie udało." if self.note else None,
+                buttons=buttons)
+
         if self.page == "rate":
             i = err.info if err and err.kind == "rate" else {"cable_sr": "?", "out_sr": "?", "out_name": "głośniki"}
             intro = [f"Kabel działa z częstotliwością {i['cable_sr']} Hz, a {i['out_name']} z {i['out_sr']} Hz. "
@@ -921,12 +972,22 @@ class Visual:
             self.setup_error = e
             a.mode = "loopback"        # na czas konfiguracji: podgląd bez opóźnienia
             eng = Engine(a)
+        try:
+            eng.start()
+        except OSError as e:           # system nie pozwolił otworzyć urządzenia
+            eng.stop()
+            if mode == "loopback":
+                raise
+            kind = "mic" if windows_mic_blocked() else "open"
+            self.setup_error = SetupError(kind, str(e), device=(eng.in_dev or {}).get("name", ""))
+            a.mode = "loopback"
+            eng = Engine(a)
+            eng.start()
         self.eng = eng
         self.ana = Analyzer(eng.sr, eng.ring)
         self.last_seen = {"hit": -1, "kick": -1}
         self.last_drop, self.armed_drop = -10 ** 9, None
         self.engine_t0, self.heard = time.perf_counter(), False
-        eng.start()
         print(eng.describe(), flush=True)
 
     def boot(self):
@@ -1256,7 +1317,7 @@ def main():
     p.add_argument("--screenshot", help=argparse.SUPPRESS)
     p.add_argument("--open-menu", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--open-picker", action="store_true", help=argparse.SUPPRESS)
-    p.add_argument("--wizard", choices=["install", "rate", "route"], help=argparse.SUPPRESS)
+    p.add_argument("--wizard", choices=["install", "rate", "route", "mic", "open"], help=argparse.SUPPRESS)
     args = p.parse_args()
     if args.list:
         return list_devices()

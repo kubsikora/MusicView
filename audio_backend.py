@@ -281,6 +281,13 @@ def plan(be, mode, cable=None, out=None, out_fallback=False):
             raise SetupError("rate", "Różne częstotliwości kabla i głośników.",
                              cable_sr=int(cab["defaultSampleRate"]), out_sr=sr, out_name=out_dev["name"])
         res["in_dev"] = cab
+        if IS_WIN and not USE_SD:
+            # Zapas: gdy Windows nie wpuszcza nagrywania z CABLE Output (np. wyłączony dostęp do mikrofonu),
+            # ten sam dźwięk da się złapać jako loopback wyjścia CABLE Input.
+            in_name = cab["name"].lower().replace("output", "input")
+            res["in_fallback"] = next((d for d in devs if d.get("isLoopbackDevice")
+                                       and d["name"].lower().startswith(in_name)
+                                       and int(d["defaultSampleRate"]) == sr), None)
     return res
 
 
@@ -302,6 +309,24 @@ def list_outputs(be):
 def output_key(dev):
     """Klucz urządzenia wyjściowego w formacie list_outputs()."""
     return dev.get("pulse_sink") or dev["name"]
+
+
+def windows_mic_blocked():
+    """True, gdy w ustawieniach prywatności Windows dostęp do mikrofonu jest wyłączony
+    (dla całego urządzenia albo dla aplikacji klasycznych). Wirtualny kabel też jest wtedy zablokowany."""
+    if not IS_WIN:
+        return False
+    import winreg
+    key = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
+    for root, sub in ((winreg.HKEY_LOCAL_MACHINE, key), (winreg.HKEY_CURRENT_USER, key),
+                      (winreg.HKEY_CURRENT_USER, key + r"\NonPackaged")):
+        try:
+            with winreg.OpenKey(root, sub) as k:
+                if winreg.QueryValueEx(k, "Value")[0] == "Deny":
+                    return True
+        except OSError:
+            pass
+    return False
 
 
 def list_devices():
