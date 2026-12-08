@@ -82,6 +82,10 @@ class Ring:
 
 # ───────────────────────────── silnik audio ─────────────────────────────
 
+class OutputError(OSError):
+    """Nie udało się otworzyć wyjścia (głośników)."""
+
+
 class Engine:
     def __init__(self, args):
         self.be = make_backend()
@@ -115,6 +119,7 @@ class Engine:
         self.underruns = self.resyncs = 0
         self.in_ch = 2
         self.streams = []
+        self.t_started = self.out_cb_time = None
 
     @property
     def delay_frames(self):
@@ -136,9 +141,19 @@ class Engine:
                 self.in_dev = self.in_fallback          # ten sam dźwięk, łapany z drugiej strony kabla
                 self._open_input()
         if self.out_dev is not None:
-            s = self.be.open_output(self.out_dev, self.sr, self._out_cb)
+            try:
+                s = self.be.open_output(self.out_dev, self.sr, self._out_cb)
+            except OSError as e:
+                raise OutputError(str(e)) from e
             self.out_latency = int(s.latency * self.sr)
             self.streams.append(s)
+        self.t_started = time.perf_counter()
+
+    def output_stalled(self, limit=1.5):
+        """True, gdy głośniki przestały pobierać dźwięk (np. odłączone słuchawki, wyłączony telewizor)."""
+        if self.out_dev is None or self.t_started is None:
+            return False
+        return time.perf_counter() - (self.out_cb_time or self.t_started) > limit
 
     def _open_input(self):
         ch = max(1, self.in_dev["maxInputChannels"])
@@ -167,6 +182,7 @@ class Engine:
             self.file_pos = (self.file_pos + n) % len(self.file_data)  # zapętlenie
 
     def _out_cb(self, frame_count):
+        self.out_cb_time = time.perf_counter()
         d = self.delay_frames
         silence = np.zeros((frame_count, 2), np.float32)
         if self.file_data is not None:
@@ -940,6 +956,7 @@ class Visual:
         self.menu = Menu(self)
         self.wizard = Wizard(self)
         self.picker = OutputPicker(self)
+        self.last_restart = 0.0
         self.setup_error = None
         self.engine_t0 = time.perf_counter()
         self.heard = False          # czy w kablu był już jakiś dźwięk
@@ -973,7 +990,14 @@ class Visual:
             a.mode = "loopback"        # na czas konfiguracji: podgląd bez opóźnienia
             eng = Engine(a)
         try:
-            eng.start()
+            try:
+                eng.start()
+            except OutputError:        # wybrane głośniki nie dają się otworzyć → domyślne
+                eng.stop()
+                a.out = None
+                eng = Engine(a)
+                eng.start()
+                eng.out_missing = bool(self.settings.get("out"))
         except OSError as e:           # system nie pozwolił otworzyć urządzenia
             eng.stop()
             if mode == "loopback":
@@ -1139,6 +1163,10 @@ class Visual:
             self.menu.update(pg.mouse.get_pos(),
                              pg.mouse.get_focused() and not self.wizard.active and not self.picker.active)
             self.ana.update()
+            now = time.perf_counter()
+            if self.eng.output_stalled() and now - self.last_restart > 3:
+                self.last_restart = now          # głośniki zniknęły: uruchom audio od nowa na dostępnych
+                self.restart_engine()
             self.draw()
             pg.display.flip()
             self.clock.tick(60)
